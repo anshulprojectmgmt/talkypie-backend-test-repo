@@ -212,13 +212,16 @@ export const createAssistant = async (req, res) => {
         },
         silenceTimeoutSeconds: 30,
         voice: {
-          provider: "vapi",
+          provider: "emSmWzY0c0xtx5IFMCVv",
           voiceId: "Emma",
           speed: 1,
         },
         transcriber: transcriptionSetup,
         stopSpeakingPlan: {
-          backoffSeconds: 4,
+          numWords: 0,
+          voiceSeconds: 0.18,
+          backoffSeconds: 0.6,
+          acknowledgementPhrases: ["mm-hmm", "uh-huh", "yeah", "okay", "right"],
         },
         firstMessage: `Hi ${childName || "there"}! I am ${
           toyName || "Eva"
