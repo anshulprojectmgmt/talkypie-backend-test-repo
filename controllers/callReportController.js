@@ -212,8 +212,8 @@ export const createAssistant = async (req, res) => {
         },
         silenceTimeoutSeconds: 30,
         voice: {
-          provider: "emSmWzY0c0xtx5IFMCVv",
           voiceId: "Emma",
+          provider: "vapi",
           speed: 1,
         },
         transcriber: transcriptionSetup,
