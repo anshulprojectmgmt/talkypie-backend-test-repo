@@ -8,9 +8,7 @@ import { AssistantOwnershipModel } from "../models/assistantOwnershipModel.js";
 dotenv.config();
 
 const FALLBACK_BACKEND_URL = "https://talkypie-backend-v3.onrender.com";
-const defaultVapiApiKey =
-  process.env.DEFAULT_VAPI_PRIVATE_KEY ||
-  "a40bdb51-da75-4263-bd2f-28cc8f6593ed";
+const defaultVapiApiKey = process.env.DEFAULT_VAPI_PRIVATE_KEY;
 
 const assistantOwnerCache = new Map(); // key: assistantId => owner info
 
@@ -145,6 +143,7 @@ export const createAssistant = async (req, res) => {
 
   if (!vapiKey || vapiKey === "null") {
     vapiKey = defaultVapiApiKey;
+    console.log(vapiKey);
   }
 
   try {
