@@ -367,6 +367,7 @@ export const getSessions = async (req, res) => {
           recordingUrl: {
             $ifNull: ["$recordingUrl", "$artifact.recordingUrl"],
           },
+          callId: { $ifNull: ["$callId", "$call.id"] },
           durationMinutes: {
             $ifNull: [
               "$durationMinutes",
@@ -393,6 +394,7 @@ export const getSessions = async (req, res) => {
                 durationSeconds: 1,
                 summary: 1,
                 recordingUrl: 1,
+                callId: 1,
               },
             },
           ],
@@ -411,12 +413,54 @@ export const getSessions = async (req, res) => {
     ]);
 
     const callData = result[0]?.data || [];
+    // Stored Vapi recording URLs point to private storage. Resolve a fresh
+    // signed download URL on the server so the existing audio player can use it.
+    await Promise.all(callData.map(async (session) => {
+      const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+      let callId = session.callId;
+      delete session.callId;
+      if (!uuidPattern.test(callId || "")) {
+        try {
+          callId = new URL(session.recordingUrl).pathname.split("/").pop().slice(0, 36);
+        } catch {
+          callId = null;
+        }
+      }
+      if (!uuidPattern.test(callId || "")) {
+        session.recordingUrl = null;
+        return;
+      }
+      try {
+        const recording = await axios.get(
+          `https://api.vapi.ai/call/${callId}/mono-recording`,
+          {
+            headers: { Authorization: `Bearer ${defaultVapiApiKey}` },
+            maxRedirects: 0,
+            responseType: "stream",
+            timeout: 10000,
+            validateStatus: (status) => status === 302,
+          },
+        );
+        recording.data.destroy();
+        const signedUrl = new URL(recording.headers.location);
+        session.recordingUrl = signedUrl.protocol === "https:" ? signedUrl.href : null;
+      } catch (error) {
+        error.response?.data?.destroy?.();
+        session.recordingUrl = null;
+        console.error("Failed to retrieve session recording", {
+          callId,
+          status: error.response?.status,
+          code: error.code,
+        });
+      }
+    }));
     const totals = result[0]?.totals[0] || {
       totalCost: 0,
       totalMinutes: 0,
       totalSessions: 0,
     };
 
+    res.set("Cache-Control", "private, no-store");
     return res.status(200).json({ callData, ...totals });
   } catch (error) {
     console.error("Error getting sessions:", error);
