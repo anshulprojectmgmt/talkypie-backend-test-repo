@@ -23,6 +23,7 @@ const defaultOrigins = [
   "http://localhost:5173",
   "http://127.0.0.1:5173",
   "https://talkypie-v5.onrender.com",
+  "https://v8nzlq5n-5173.inc1.devtunnels.ms",
 ];
 
 const allowedOrigins = [...new Set([...defaultOrigins, ...configuredOrigins])];

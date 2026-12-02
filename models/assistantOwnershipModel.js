@@ -31,6 +31,7 @@ const assistantOwnershipSchema = new mongoose.Schema(
       type: String,
       default: "",
     },
+    configFingerprint: String,
   },
   { timestamps: true },
 );

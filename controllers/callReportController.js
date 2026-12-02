@@ -1,4 +1,5 @@
 import axios from "axios";
+import { createHash } from "node:crypto";
 import { AccessToken } from "livekit-server-sdk";
 import dotenv from "dotenv";
 import { mongooseConnection } from "../config/mongooseConfig.js";
@@ -11,6 +12,25 @@ const FALLBACK_BACKEND_URL = "https://talkypie-backend-v3.onrender.com";
 const defaultVapiApiKey = process.env.DEFAULT_VAPI_PRIVATE_KEY;
 
 const assistantOwnerCache = new Map(); // key: assistantId => owner info
+const assistantSyncs = new Map();
+
+function matchesManagedSettings(actual, desired) {
+  if (Array.isArray(desired)) {
+    return (
+      Array.isArray(actual) &&
+      actual.length === desired.length &&
+      desired.every((value, index) =>
+        matchesManagedSettings(actual[index], value),
+      )
+    );
+  }
+  if (desired !== null && typeof desired === "object") {
+    return Object.entries(desired).every(([key, value]) =>
+      matchesManagedSettings(actual?.[key], value),
+    );
+  }
+  return actual === desired;
+}
 
 function buildProfileKey({ userId, childName, age, gender }) {
   return `${userId}:${childName}-${age || "na"}-${gender || "na"}`
@@ -25,9 +45,10 @@ async function upsertAssistantOwnership({
   userId,
   userEmail,
   webhookUrl,
+  configFingerprint,
 }) {
   await AssistantOwnershipModel.updateOne(
-    { profileKey, userId },
+    { assistantId, userId },
     {
       $set: {
         assistantId,
@@ -36,6 +57,7 @@ async function upsertAssistantOwnership({
         userId,
         userEmail,
         webhookUrl: webhookUrl || "",
+        configFingerprint,
       },
     },
     { upsert: true },
@@ -143,13 +165,21 @@ export const createAssistant = async (req, res) => {
 
   if (!vapiKey || vapiKey === "null") {
     vapiKey = defaultVapiApiKey;
-    console.log(vapiKey);
   }
 
+  const previousSync = assistantSyncs.get(profileKey);
+  let finishSync;
+  const currentSync = new Promise((resolve) => {
+    finishSync = resolve;
+  });
+  assistantSyncs.set(profileKey, currentSync);
+
   try {
+    await previousSync;
     await mongooseConnection();
-    const runtimeBackendUrl = process.env.BACKEND_URL;
-    console.log(runtimeBackendUrl);
+    const runtimeBackendUrl = normalizeBaseUrl(
+      process.env.BACKEND_URL || FALLBACK_BACKEND_URL,
+    );
     const webhookUrl = `${runtimeBackendUrl}/vapi/end-call-report`;
 
     const existingOwnership = await AssistantOwnershipModel.findOne({
@@ -159,22 +189,6 @@ export const createAssistant = async (req, res) => {
       .sort({ updatedAt: -1 })
       .lean();
 
-    const canReuseOwnedAssistant =
-      existingOwnership?.assistantId &&
-      existingOwnership?.webhookUrl === webhookUrl;
-
-    if (canReuseOwnedAssistant) {
-      assistantOwnerCache.set(existingOwnership.assistantId, {
-        userId: existingOwnership.userId,
-        userEmail: existingOwnership.userEmail,
-      });
-      return res.status(200).json({
-        assistantId: existingOwnership.assistantId,
-        reused: true,
-        message: "Existing assistant reused",
-      });
-    }
-
     const websocketUrl = `${toWebsocketUrl(runtimeBackendUrl)}/api/custom-transcriber`;
     const transcriptionSetup = customTranscript
       ? {
@@ -183,8 +197,10 @@ export const createAssistant = async (req, res) => {
         }
       : {
           provider: "deepgram",
-          model: "nova-2",
+          model: "nova-3",
           language: "en-IN",
+          // Admit quieter recognized speech without accepting every noise fragment.
+          confidenceThreshold: 0.25,
         };
 
     const finalPrompt = buildCustomPrompt({
@@ -194,65 +210,110 @@ export const createAssistant = async (req, res) => {
       prompt,
     });
 
-    const response = await axios.post(
-      "https://api.vapi.ai/assistant",
-      {
-        name: `Eva-${childName}`,
-        model: {
-          provider: "openai",
-          model: "gpt-4o-mini",
-          messages: [
-            {
-              role: "system",
-              content: finalPrompt,
-            },
-          ],
-          temperature: 0.3,
-        },
-        silenceTimeoutSeconds: 30,
-        voice: {
-          voiceId: "Emma",
-          provider: "vapi",
-          speed: 1,
-        },
-        transcriber: transcriptionSetup,
-        stopSpeakingPlan: {
-          numWords: 0,
-          voiceSeconds: 0.18,
-          backoffSeconds: 0.6,
-          acknowledgementPhrases: ["mm-hmm", "uh-huh", "yeah", "okay", "right"],
-        },
-        firstMessage: `Hi ${childName || "there"}! I am ${
-          toyName || "Eva"
-        }! How can I assist you today?`,
-        firstMessageMode: "assistant-speaks-first",
-        serverMessages: ["end-of-call-report", "function-call"],
-        server: {
-          url: webhookUrl,
-        },
+    const settings = {
+      name: `Eva-${childName}`,
+      model: {
+        provider: "openai",
+        model: "gpt-4o-mini",
+        messages: [
+          {
+            role: "system",
+            content: finalPrompt,
+          },
+        ],
+        temperature: 0.3,
       },
-      {
-        headers: {
-          Authorization: `Bearer ${vapiKey}`,
-        },
+      silenceTimeoutSeconds: 30,
+      voice: {
+        voiceId: "Emma",
+        provider: "vapi",
+        speed: 1,
       },
-    );
+      transcriber: transcriptionSetup,
+      stopSpeakingPlan: {
+        numWords: 0,
+        voiceSeconds: 0.18,
+        backoffSeconds: 0.6,
+        acknowledgementPhrases: ["mm-hmm", "uh-huh", "yeah", "okay", "right"],
+      },
+      firstMessage: `Hi ${childName || "there"}! I am ${
+        toyName || "Eva"
+      }! How can I assist you today?`,
+      firstMessageMode: "assistant-speaks-first",
+      serverMessages: ["end-of-call-report", "function-call"],
+      server: {
+        url: webhookUrl,
+      },
+    };
+    const configFingerprint = createHash("sha256")
+      .update(JSON.stringify([vapiKey, settings]))
+      .digest("hex");
+    const options = {
+      headers: { Authorization: `Bearer ${vapiKey}` },
+      timeout: 15000,
+    };
+    const endpoint = "https://api.vapi.ai/assistant";
+    let assistantId = existingOwnership?.assistantId;
+    let message = "Existing assistant reused";
+    let reused = Boolean(assistantId);
 
-    const assistantId = response.data.id;
-    await upsertAssistantOwnership({
-      assistantId,
-      profileKey,
-      childName,
-      userId: req.user.id,
-      userEmail: req.user.email,
-      webhookUrl,
-    });
+    if (
+      assistantId &&
+      existingOwnership.configFingerprint !== configFingerprint
+    ) {
+      const url = `${endpoint}/${assistantId}`;
+      try {
+        const { data: currentSettings } = await axios.get(url, options);
+        const changes = {};
+        for (const [key, value] of Object.entries(settings)) {
+          const current = currentSettings[key];
+          if (matchesManagedSettings(current, value)) continue;
+          const canKeepProviderOptions =
+            current &&
+            ["model", "voice", "transcriber", "server"].includes(key) &&
+            current.provider === value.provider;
+          changes[key] = canKeepProviderOptions
+            ? { ...current, ...value }
+            : value;
+        }
+        if (Object.keys(changes).length) {
+          await axios.patch(url, changes, options);
+          message = "Existing assistant updated";
+        }
+      } catch (error) {
+        if (error.response?.status !== 404) throw error;
+        assistantId = undefined;
+        reused = false;
+      }
+    }
+    if (!assistantId) {
+      const { data } = await axios.post(endpoint, settings, options);
+      assistantId = data.id;
+      message = "New assistant created";
+    }
+
+    if (!reused || existingOwnership.configFingerprint !== configFingerprint) {
+      await upsertAssistantOwnership({
+        assistantId,
+        profileKey,
+        childName,
+        userId: req.user.id,
+        userEmail: req.user.email,
+        webhookUrl,
+        configFingerprint,
+      });
+    } else {
+      assistantOwnerCache.set(assistantId, {
+        userId: req.user.id,
+        userEmail: req.user.email,
+      });
+    }
 
     res.status(200).json({
       assistantId,
-      reused: false,
+      reused,
       finalPrompt,
-      message: "New assistant created",
+      message,
     });
   } catch (error) {
     console.error(
@@ -267,6 +328,10 @@ export const createAssistant = async (req, res) => {
       return res.status(402).json({ error: "VAPI credits exhausted" });
     }
     return res.status(500).json({ error: "Failed to create assistant" });
+  } finally {
+    finishSync();
+    if (assistantSyncs.get(profileKey) === currentSync)
+      assistantSyncs.delete(profileKey);
   }
 };
 
@@ -415,45 +480,51 @@ export const getSessions = async (req, res) => {
     const callData = result[0]?.data || [];
     // Stored Vapi recording URLs point to private storage. Resolve a fresh
     // signed download URL on the server so the existing audio player can use it.
-    await Promise.all(callData.map(async (session) => {
-      const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-      let callId = session.callId;
-      delete session.callId;
-      if (!uuidPattern.test(callId || "")) {
-        try {
-          callId = new URL(session.recordingUrl).pathname.split("/").pop().slice(0, 36);
-        } catch {
-          callId = null;
+    await Promise.all(
+      callData.map(async (session) => {
+        const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+        let callId = session.callId;
+        delete session.callId;
+        if (!uuidPattern.test(callId || "")) {
+          try {
+            callId = new URL(session.recordingUrl).pathname
+              .split("/")
+              .pop()
+              .slice(0, 36);
+          } catch {
+            callId = null;
+          }
         }
-      }
-      if (!uuidPattern.test(callId || "")) {
-        session.recordingUrl = null;
-        return;
-      }
-      try {
-        const recording = await axios.get(
-          `https://api.vapi.ai/call/${callId}/mono-recording`,
-          {
-            headers: { Authorization: `Bearer ${defaultVapiApiKey}` },
-            maxRedirects: 0,
-            responseType: "stream",
-            timeout: 10000,
-            validateStatus: (status) => status === 302,
-          },
-        );
-        recording.data.destroy();
-        const signedUrl = new URL(recording.headers.location);
-        session.recordingUrl = signedUrl.protocol === "https:" ? signedUrl.href : null;
-      } catch (error) {
-        error.response?.data?.destroy?.();
-        session.recordingUrl = null;
-        console.error("Failed to retrieve session recording", {
-          callId,
-          status: error.response?.status,
-          code: error.code,
-        });
-      }
-    }));
+        if (!uuidPattern.test(callId || "")) {
+          session.recordingUrl = null;
+          return;
+        }
+        try {
+          const recording = await axios.get(
+            `https://api.vapi.ai/call/${callId}/mono-recording`,
+            {
+              headers: { Authorization: `Bearer ${defaultVapiApiKey}` },
+              maxRedirects: 0,
+              responseType: "stream",
+              timeout: 10000,
+              validateStatus: (status) => status === 302,
+            },
+          );
+          recording.data.destroy();
+          const signedUrl = new URL(recording.headers.location);
+          session.recordingUrl =
+            signedUrl.protocol === "https:" ? signedUrl.href : null;
+        } catch (error) {
+          error.response?.data?.destroy?.();
+          session.recordingUrl = null;
+          console.error("Failed to retrieve session recording", {
+            callId,
+            status: error.response?.status,
+            code: error.code,
+          });
+        }
+      }),
+    );
     const totals = result[0]?.totals[0] || {
       totalCost: 0,
       totalMinutes: 0,
